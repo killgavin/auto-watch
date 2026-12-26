@@ -1,26 +1,47 @@
 import argparse
+import ctypes
+import ctypes.wintypes
+import math
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Frame, Locator, Page, sync_playwright
 
+PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_START_URL = "https://learn.duotify.com/video/watch?slug=muse-bot&sectionId=420"
-DEFAULT_STATE_FILE = Path(__file__).resolve().parent / "auth_state.json"
+DEFAULT_STATE_FILE = PROJECT_DIR / "auth_state.json"
+DEFAULT_AUDIO_DEVICE = "Stereo Mix (Realtek(R) Audio)"
+DEFAULT_AUDIO_MONITOR_PATH = (
+    r"E:\我做的程式\AudioSignalMonitor\bin\Release\net10.0-windows7.0\AudioSignalMonitor.exe"
+)
 
 VIDEO_READY_MIN_STATE = 2
 COMPLETION_TOLERANCE_SEC = 1.0
 PROGRESS_LOG_INTERVAL_SEC = 15.0
 CC_KEYWORD_PATTERN = re.compile(r"\bcc\b|caption|subtitle|字幕", re.IGNORECASE)
+INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+MONITOR_DEFAULTTONEAREST = 2
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.wintypes.DWORD),
+        ("rcMonitor", ctypes.wintypes.RECT),
+        ("rcWork", ctypes.wintypes.RECT),
+        ("dwFlags", ctypes.wintypes.DWORD),
+    ]
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="自動載入登入狀態並連續播放多奇教育訓練課程影片。"
+        description="自動載入登入狀態並連續播放多奇教育訓練課程影片（支援全螢幕與自動錄影合併）。"
     )
     parser.add_argument(
         "--url",
@@ -35,7 +56,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--headless",
         action="store_true",
-        help="以無頭模式執行瀏覽器（預設為有頭模式）",
+        help="以無頭模式執行瀏覽器（預設為有頭模式，不可與 --record 並用）",
     )
     parser.add_argument(
         "--mute",
@@ -53,6 +74,78 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="診斷模式：印出頁面 frames、<video>、textTracks、CC 按鈕與「下一節」按鈕資訊後結束",
     )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="依每節影片長度自動呼叫 ffmpeg 錄製並合併為獨立 MP4",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="",
+        help="錄影輸出目錄（預設：專案目錄/recordings/<課程slug>）",
+    )
+    parser.add_argument(
+        "--fullscreen",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="啟用全螢幕與滿版影片覆蓋（預設在 --record 時自動開啟，可用 --no-fullscreen 停用）",
+    )
+    parser.add_argument(
+        "--from-start",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="每節強制從 00:00 開始播放（預設在 --record 時自動開啟，可用 --no-from-start 停用）",
+    )
+    parser.add_argument(
+        "--offset-x",
+        type=int,
+        default=1920,
+        help="目標螢幕左上角 X 座標（預設：1920，對應右側第二螢幕）",
+    )
+    parser.add_argument(
+        "--offset-y",
+        type=int,
+        default=0,
+        help="目標螢幕左上角 Y 座標（預設：0）",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=1920,
+        help="目標螢幕寬度（預設：1920）",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=1080,
+        help="目標螢幕高度（預設：1080）",
+    )
+    parser.add_argument(
+        "--audio-device",
+        default=DEFAULT_AUDIO_DEVICE,
+        help=f"ffmpeg dshow 音訊裝置名稱（預設：{DEFAULT_AUDIO_DEVICE}）",
+    )
+    parser.add_argument(
+        "--audio-monitor",
+        action="store_true",
+        help="啟動前同時開啟 AudioSignalMonitor.exe",
+    )
+    parser.add_argument(
+        "--audio-monitor-path",
+        default=DEFAULT_AUDIO_MONITOR_PATH,
+        help=f"AudioSignalMonitor.exe 路徑（預設：{DEFAULT_AUDIO_MONITOR_PATH}）",
+    )
+    parser.add_argument(
+        "--duration-buffer",
+        type=int,
+        default=15,
+        help="ffmpeg -t 安全上限額外緩衝秒數（預設：15）",
+    )
+    parser.add_argument(
+        "--keep-segments",
+        action="store_true",
+        help="合併為 MP4 後保留中繼 .mkv 分段檔與 filelist.txt",
+    )
     return parser.parse_args()
 
 
@@ -65,6 +158,59 @@ def format_seconds(seconds: float | None) -> str:
     if hours > 0:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
+
+
+def format_ffmpeg_duration(seconds: float) -> str:
+    total = max(1, int(math.ceil(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = INVALID_FILENAME_CHARS.sub("_", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
+    if len(cleaned) > 80:
+        cleaned = cleaned[:80].rstrip(" .")
+    return cleaned or "section"
+
+
+def extract_section_meta(page: Page, section_index: int) -> tuple[str, str]:
+    """從目前頁面網址與標題萃取出 (course_slug, section_basename)。"""
+    parsed = urlparse(page.url)
+    qs = parse_qs(parsed.query)
+    raw_slug = (qs.get("slug") or ["course"])[0]
+    course_slug = sanitize_filename(raw_slug)
+    section_id = (qs.get("sectionId") or [""])[0]
+
+    section_title = ""
+    try:
+        title_text = page.evaluate(
+            """() => {
+                const container = document.querySelector('.course-title-container');
+                if (container) {
+                    const lines = (container.innerText || '')
+                        .split(/\\r?\\n/)
+                        .map(s => s.trim())
+                        .filter(Boolean);
+                    if (lines.length >= 2) return lines[lines.length - 1];
+                    if (lines.length === 1) return lines[0];
+                }
+                const heading = document.querySelector('h1, h2');
+                if (heading && heading.innerText) return heading.innerText.trim();
+                return document.title || '';
+            }"""
+        )
+        section_title = sanitize_filename(str(title_text or ""))
+    except PlaywrightError:
+        section_title = ""
+
+    parts = [f"{section_index:02d}"]
+    if section_title:
+        parts.append(section_title)
+    if section_id:
+        parts.append(f"section{sanitize_filename(section_id)}")
+    return course_slug, "_".join(parts)
 
 
 def find_video_frame(page: Page, timeout: float = 20.0) -> Frame | None:
@@ -81,6 +227,159 @@ def find_video_frame(page: Page, timeout: float = 20.0) -> Frame | None:
                 continue
         time.sleep(0.5)
     return None
+
+
+def get_video_state(video_frame: Frame) -> dict[str, Any] | None:
+    """讀取 <video> 播放進度與狀態。"""
+    try:
+        if video_frame.is_detached():
+            return None
+        return video_frame.evaluate(
+            """() => {
+                const video = document.querySelector('video');
+                if (!video) return null;
+                return {
+                    currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+                    duration: Number.isFinite(video.duration) ? video.duration : 0,
+                    ended: Boolean(video.ended),
+                    paused: Boolean(video.paused),
+                    readyState: Number(video.readyState || 0),
+                    muted: Boolean(video.muted)
+                };
+            }"""
+        )
+    except PlaywrightError:
+        return None
+
+
+def wait_for_video_metadata(video_frame: Frame, timeout: float = 20.0) -> dict[str, Any] | None:
+    """等待 <video> 載入 metadata 並取得有效片長 duration > 0。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = get_video_state(video_frame)
+        if state and state["readyState"] >= 1 and state["duration"] > 0:
+            return state
+        time.sleep(0.4)
+    return get_video_state(video_frame)
+
+
+def prepare_video_from_start(video_frame: Frame) -> None:
+    """暫停影片並強制將播放進度歸零至 00:00。"""
+    try:
+        video_frame.evaluate(
+            """() => {
+                const video = document.querySelector('video');
+                if (!video) return;
+                video.pause();
+                try {
+                    video.currentTime = 0;
+                } catch (e) {}
+            }"""
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            state = get_video_state(video_frame)
+            if state is not None and state["currentTime"] < 1.0:
+                break
+            time.sleep(0.2)
+    except PlaywrightError:
+        pass
+
+
+def set_video_fullscreen_overlay(video_frame: Frame, enabled: bool) -> None:
+    """套用或移除滿版全螢幕 <video> 樣式，並暫時隱藏原生控制列。"""
+    try:
+        video_frame.evaluate(
+            """(enable) => {
+                const styleId = 'duotify-auto-fullscreen-style';
+                const video = document.querySelector('video');
+                if (enable) {
+                    if (!document.getElementById(styleId)) {
+                        const style = document.createElement('style');
+                        style.id = styleId;
+                        style.textContent = `
+                            html, body {
+                                overflow: hidden !important;
+                                background: #000 !important;
+                                cursor: none !important;
+                            }
+                            video {
+                                position: fixed !important;
+                                inset: 0 !important;
+                                width: 100vw !important;
+                                height: 100vh !important;
+                                max-width: none !important;
+                                max-height: none !important;
+                                object-fit: contain !important;
+                                background: #000 !important;
+                                z-index: 2147483647 !important;
+                                cursor: none !important;
+                            }
+                        `;
+                        (document.head || document.documentElement).appendChild(style);
+                    }
+                    if (video) {
+                        if (video.dataset.duotifyPrevControls === undefined) {
+                            video.dataset.duotifyPrevControls = video.controls ? '1' : '0';
+                        }
+                        video.controls = false;
+                        video.removeAttribute('controls');
+                    }
+                } else {
+                    const existing = document.getElementById(styleId);
+                    if (existing) existing.remove();
+                    if (video && video.dataset.duotifyPrevControls !== undefined) {
+                        const hadControls = video.dataset.duotifyPrevControls === '1';
+                        video.controls = hadControls;
+                        if (hadControls) video.setAttribute('controls', '');
+                        delete video.dataset.duotifyPrevControls;
+                    }
+                }
+            }""",
+            enabled,
+        )
+    except PlaywrightError:
+        pass
+
+
+def detect_browser_monitor(
+    page: Page, fallback: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """偵測瀏覽器視窗當下所在的螢幕位置與解析度 (offset_x, offset_y, width, height)。"""
+    if sys.platform != "win32":
+        return fallback
+
+    try:
+        rect = page.evaluate(
+            """() => ({
+                x: Number(window.screenX || 0),
+                y: Number(window.screenY || 0),
+                w: Math.max(1, Number(window.outerWidth || window.innerWidth || 1)),
+                h: Math.max(1, Number(window.outerHeight || window.innerHeight || 1))
+            })"""
+        )
+        cx = int(rect["x"] + rect["w"] / 2)
+        cy = int(rect["y"] + rect["h"] / 2)
+
+        user32 = ctypes.windll.user32
+        point = ctypes.wintypes.POINT(cx, cy)
+        hmon = user32.MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return fallback
+
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return fallback
+
+        mon = info.rcMonitor
+        width = mon.right - mon.left
+        height = mon.bottom - mon.top
+        if width <= 0 or height <= 0:
+            return fallback
+        return int(mon.left), int(mon.top), int(width), int(height)
+    except Exception:
+        return fallback
 
 
 def disable_subtitles(page: Page, video_frame: Frame) -> dict[str, Any]:
@@ -120,7 +419,6 @@ def disable_subtitles(page: Page, video_frame: Frame) -> dict[str, Any]:
     except PlaywrightError:
         native_disabled = 0
 
-    # 檢查常見自訂播放器（如 Video.js / Plyr / 自訂 aria-pressed 按鈕）且僅在明確為開啟狀態時點擊關閉
     cc_selectors = [
         "button[aria-pressed='true']",
         "[role='button'][aria-pressed='true']",
@@ -155,11 +453,13 @@ def disable_subtitles(page: Page, video_frame: Frame) -> dict[str, Any]:
                     if not CC_KEYWORD_PATTERN.search(combined):
                         continue
 
-                    # 避免對預設未啟用的 Video.js/Plyr 按鈕盲目點擊（只關掉明確啟用的）
                     is_active = (
                         meta["ariaPressed"] == "true"
                         or "plyr__control--pressed" in meta["classes"]
-                        or "vjs-menu-item" in meta["classes"] and "vjs-selected" in meta["classes"]
+                        or (
+                            "vjs-menu-item" in meta["classes"]
+                            and "vjs-selected" in meta["classes"]
+                        )
                     )
                     if not is_active:
                         continue
@@ -220,29 +520,6 @@ def ensure_playing(video_frame: Frame, mute: bool = False) -> dict[str, Any]:
         return {"started": False, "muted_fallback": False, "error": str(exc)}
 
 
-def get_video_state(video_frame: Frame) -> dict[str, Any] | None:
-    """讀取 <video> 播放進度與狀態。"""
-    try:
-        if video_frame.is_detached():
-            return None
-        return video_frame.evaluate(
-            """() => {
-                const video = document.querySelector('video');
-                if (!video) return null;
-                return {
-                    currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
-                    duration: Number.isFinite(video.duration) ? video.duration : 0,
-                    ended: Boolean(video.ended),
-                    paused: Boolean(video.paused),
-                    readyState: Number(video.readyState || 0),
-                    muted: Boolean(video.muted)
-                };
-            }"""
-        )
-    except PlaywrightError:
-        return None
-
-
 def wait_for_video_end(
     page: Page,
     video_frame: Frame,
@@ -259,12 +536,10 @@ def wait_for_video_end(
             print(f"[跳轉] 偵測到頁面已自動切換至：{current_url}")
             return "auto_advanced"
 
-        # 確保持續關閉延遲載入的字幕軌
         disable_subtitles(page, video_frame)
 
         state = get_video_state(video_frame)
         if state is None:
-            # 嘗試重新尋找 video frame（例如播放器重載）
             refreshed = find_video_frame(page, timeout=5.0)
             if refreshed is None:
                 if page.url != section_url and "/video/watch" in page.url:
@@ -416,6 +691,162 @@ def go_to_next_section(page: Page) -> bool:
     return page.url != old_url
 
 
+def start_ffmpeg_recording(
+    section_dir: Path,
+    prefix: str,
+    monitor: tuple[int, int, int, int],
+    audio_device: str,
+    duration_sec: float,
+) -> subprocess.Popen[bytes]:
+    """啟動 ffmpeg 依 record_and_merge.bat 相同參數進行分段錄影。"""
+    section_dir.mkdir(parents=True, exist_ok=True)
+    x, y, w, h = monitor
+    duration_str = format_ffmpeg_duration(duration_sec)
+    segment_pattern = str(section_dir / f"{prefix}_%03d.mkv")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "gdigrab",
+        "-framerate",
+        "60",
+        "-offset_x",
+        str(x),
+        "-offset_y",
+        str(y),
+        "-video_size",
+        f"{w}x{h}",
+        "-i",
+        "desktop",
+        "-f",
+        "dshow",
+        "-i",
+        f"audio={audio_device}",
+        "-t",
+        duration_str,
+        "-c:v",
+        "h264_qsv",
+        "-preset",
+        "fast",
+        "-crf",
+        "0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-segment_time",
+        "600",
+        "-reset_timestamps",
+        "1",
+        "-f",
+        "segment",
+        segment_pattern,
+    ]
+    print(f"[錄影] 區域=({x}, {y}) {w}x{h} | 音訊={audio_device} | 上限={duration_str}")
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+def stop_ffmpeg_recording(proc: subprocess.Popen[bytes]) -> None:
+    """優雅結束 ffmpeg 錄影程序，確保 MKV 寫入收尾索引。"""
+    if proc.poll() is not None:
+        return
+
+    try:
+        if proc.stdin:
+            proc.stdin.write(b"q\n")
+            proc.stdin.flush()
+    except OSError:
+        pass
+
+    try:
+        proc.wait(timeout=30)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def merge_recorded_segments(
+    section_dir: Path,
+    prefix: str,
+    final_mp4: Path,
+    keep_segments: bool = False,
+) -> bool:
+    """將分段 MKV 合併為單一 MP4，成功後依設定清理暫存分段檔。"""
+    segments = sorted(section_dir.glob(f"{prefix}_*.mkv"))
+    if not segments:
+        print(f"[警告] 找不到錄影分段檔：{section_dir / f'{prefix}_*.mkv'}")
+        return False
+
+    filelist_path = section_dir / "filelist.txt"
+    lines = []
+    for seg in segments:
+        escaped = str(seg.resolve()).replace("'", r"'\''")
+        lines.append(f"file '{escaped}'")
+    filelist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    final_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(filelist_path),
+        "-c:v",
+        "h264_qsv",
+        "-preset",
+        "medium",
+        "-c:a",
+        "copy",
+        "-y",
+        str(final_mp4),
+    ]
+    print(f"[合併] 正在合併 {len(segments)} 個分段 -> {final_mp4}")
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode != 0 or not final_mp4.is_file() or final_mp4.stat().st_size == 0:
+        print(f"[錯誤] 合併失敗（exit={result.returncode}）：\n{result.stderr[-800:]}")
+        return False
+
+    print(f"[完成] 已輸出：{final_mp4}（{final_mp4.stat().st_size / (1024 * 1024):.1f} MB）")
+    if not keep_segments:
+        for seg in segments:
+            seg.unlink(missing_ok=True)
+        filelist_path.unlink(missing_ok=True)
+        try:
+            if not any(section_dir.iterdir()):
+                section_dir.rmdir()
+        except OSError:
+            pass
+    return True
+
+
+def launch_audio_monitor(exe_path: str) -> None:
+    """若有指定則啟動 AudioSignalMonitor.exe。"""
+    target = Path(exe_path)
+    if not target.is_file():
+        print(f"[警告] 找不到 AudioSignalMonitor.exe：{target}，將略過啟動。")
+        return
+    try:
+        subprocess.Popen([str(target)], cwd=str(target.parent))
+        print(f"[工具] 已啟動 AudioSignalMonitor：{target}")
+    except OSError as exc:
+        print(f"[警告] 啟動 AudioSignalMonitor 失敗：{exc}")
+
+
 def inspect_page(page: Page) -> None:
     """診斷模式：輸出頁面 frames、<video>、textTracks、CC 按鈕與「下一節」資訊。"""
     print("=" * 60)
@@ -453,7 +884,6 @@ def inspect_page(page: Page) -> None:
         except PlaywrightError as exc:
             print(f"  [Frame {i}] 讀取失敗：{exc}")
 
-    # 檢查 CC 按鈕候選
     cc_candidates = []
     for frame in page.frames:
         try:
@@ -485,7 +915,6 @@ def inspect_page(page: Page) -> None:
     for c in cc_candidates:
         print(f"  {c}")
 
-    # 檢查「下一節」按鈕
     next_loc = page.locator("a, button").filter(has_text="下一節")
     next_count = next_loc.count()
     print(f"「下一節」候選元素（{next_count}）：")
@@ -511,13 +940,44 @@ def run(args: argparse.Namespace) -> int:
         )
         return 1
 
+    if args.record and args.headless:
+        print("[錯誤] --record 不可與 --headless 並用（無頭模式沒有桌面畫面可供錄影）。", file=sys.stderr)
+        return 1
+
+    if args.record and args.mute:
+        print("[警告] 已同時指定 --record 與 --mute，錄製出的影片將沒有課程聲音。")
+
+    if args.record and not shutil.which("ffmpeg"):
+        print("[錯誤] 找不到 ffmpeg，請確認 ffmpeg 已安裝並加入 PATH。", file=sys.stderr)
+        return 1
+
+    if args.audio_monitor:
+        launch_audio_monitor(args.audio_monitor_path)
+
+    use_fullscreen = args.fullscreen if args.fullscreen is not None else args.record
+    use_from_start = args.from_start if args.from_start is not None else args.record
+    fallback_monitor = (args.offset_x, args.offset_y, args.width, args.height)
+
+    launch_args = ["--autoplay-policy=no-user-gesture-required"]
+    if use_fullscreen:
+        launch_args.extend(
+            [
+                f"--window-position={args.offset_x},{args.offset_y}",
+                f"--window-size={args.width},{args.height}",
+                "--start-fullscreen",
+            ]
+        )
+
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=args.headless,
-            args=["--autoplay-policy=no-user-gesture-required"],
+            args=launch_args,
         )
         try:
-            context = browser.new_context(storage_state=str(state_path))
+            context_kwargs: dict[str, Any] = {"storage_state": str(state_path)}
+            if use_fullscreen:
+                context_kwargs["no_viewport"] = True
+            context = browser.new_context(**context_kwargs)
             page = context.new_page()
 
             print(f"[啟動] 前往起始頁：{args.url}")
@@ -533,7 +993,6 @@ def run(args: argparse.Namespace) -> int:
                 return 1
 
             if args.inspect:
-                # 稍微等 video/iframe 載入
                 find_video_frame(page, timeout=10.0)
                 inspect_page(page)
                 return 0
@@ -558,6 +1017,10 @@ def run(args: argparse.Namespace) -> int:
                     section_index += 1
                     continue
 
+                meta_state = wait_for_video_metadata(video_frame, timeout=20.0)
+                if use_from_start or args.record:
+                    prepare_video_from_start(video_frame)
+
                 cc_res = disable_subtitles(page, video_frame)
                 if cc_res["native_disabled"] or cc_res["ui_clicked"]:
                     print(
@@ -567,20 +1030,81 @@ def run(args: argparse.Namespace) -> int:
                 else:
                     print("[字幕] 已設定自動停用字幕軌（目前無需額外關閉）。")
 
-                play_res = ensure_playing(video_frame, mute=args.mute)
-                if play_res.get("started"):
-                    suffix = "（因自動播放限制已自動靜音）" if play_res.get("muted_fallback") and not args.mute else ""
-                    print(f"[播放] 已啟動影片播放{suffix}。")
-                else:
-                    print(f"[警告] 初次啟動播放失敗：{play_res.get('error')}，將在輪詢期間持續重試。")
+                if use_fullscreen:
+                    set_video_fullscreen_overlay(video_frame, True)
 
-                result = wait_for_video_end(
-                    page=page,
-                    video_frame=video_frame,
-                    section_url=current_url,
-                    poll_interval=args.poll_interval,
-                    mute=args.mute,
-                )
+                ffmpeg_proc: subprocess.Popen[bytes] | None = None
+                section_dir: Path | None = None
+                section_basename = f"{section_index:02d}"
+                course_slug = "course"
+                result = "ended"
+
+                try:
+                    if args.record:
+                        course_slug, section_basename = extract_section_meta(page, section_index)
+                        base_out = (
+                            Path(args.output_dir)
+                            if args.output_dir
+                            else PROJECT_DIR / "recordings" / course_slug
+                        )
+                        section_dir = base_out / f"_segments_{section_basename}"
+                        monitor = detect_browser_monitor(page, fallback_monitor)
+                        current_state = get_video_state(video_frame) or meta_state or {}
+                        duration_val = float(current_state.get("duration") or 0.0)
+                        current_pos = 0.0 if use_from_start else float(current_state.get("currentTime") or 0.0)
+                        remaining = max(10.0, duration_val - current_pos)
+                        if duration_val <= 0:
+                            remaining = 14400.0
+                        record_limit = remaining + max(0, args.duration_buffer)
+
+                        ffmpeg_proc = start_ffmpeg_recording(
+                            section_dir=section_dir,
+                            prefix=section_basename,
+                            monitor=monitor,
+                            audio_device=args.audio_device,
+                            duration_sec=record_limit,
+                        )
+                        time.sleep(0.8)
+                        if ffmpeg_proc.poll() is not None:
+                            err_out = ""
+                            if ffmpeg_proc.stderr:
+                                err_out = ffmpeg_proc.stderr.read().decode("utf-8", errors="replace")
+                            print(
+                                f"[錯誤] ffmpeg 啟動後立即退出（code={ffmpeg_proc.returncode}）：\n{err_out[-800:]}",
+                                file=sys.stderr,
+                            )
+                            return 1
+
+                    play_res = ensure_playing(video_frame, mute=args.mute)
+                    if play_res.get("started"):
+                        suffix = (
+                            "（因自動播放限制已自動靜音）"
+                            if play_res.get("muted_fallback") and not args.mute
+                            else ""
+                        )
+                        print(f"[播放] 已啟動影片播放{suffix}。")
+                    else:
+                        print(f"[警告] 初次啟動播放失敗：{play_res.get('error')}，將在輪詢期間持續重試。")
+
+                    result = wait_for_video_end(
+                        page=page,
+                        video_frame=video_frame,
+                        section_url=current_url,
+                        poll_interval=args.poll_interval,
+                        mute=args.mute,
+                    )
+                finally:
+                    if ffmpeg_proc is not None and section_dir is not None:
+                        stop_ffmpeg_recording(ffmpeg_proc)
+                        final_mp4 = section_dir.parent / f"{section_basename}.mp4"
+                        merge_recorded_segments(
+                            section_dir=section_dir,
+                            prefix=section_basename,
+                            final_mp4=final_mp4,
+                            keep_segments=args.keep_segments,
+                        )
+                    if use_fullscreen:
+                        set_video_fullscreen_overlay(video_frame, False)
 
                 if result == "auto_advanced":
                     page.wait_for_timeout(1500)

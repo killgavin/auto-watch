@@ -12,3 +12,6 @@ wheels/
 # Auth state
 auth_state.json
 .chrome-auth-profile/
+
+# Recordings
+recordings/
